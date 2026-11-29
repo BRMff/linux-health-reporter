@@ -22,7 +22,7 @@ documents the process, it does not prove it.
 | RR4 | This repository, PR #9 | The reconciler fix for RR4, after merge |
 | CLEANUP C1–C3 | Both sandboxes and this repository | Archiving the sandboxes; deleting the merged branches of PRs #8 and #9 |
 | ACTIONS-POLICY S1 | This repository | Requiring actions to be pinned to a full-length commit SHA |
-| ACTIONS-POLICY S2 | This repository | Allowing only GitHub-owned actions (`allowed_actions: selected`) |
+| ACTIONS-POLICY S2 | This repository | Excluding third-party actions: GitHub-owned and owner-local actions only (`allowed_actions: selected`) |
 | CC-GUARDRAILS | This repository, PR #10; Claude Code on the owner's machine | The local Claude Code guard, the runtime contract test and the privacy pre-review subagent |
 
 The release-gate results show what the gate **detects**. They do not show what the production
@@ -134,7 +134,7 @@ before and after records. The next step (S2, `allowed_actions: selected`) was no
 the next section.
 Ratified by the owner on 22 November 2026: `LHR-ACTIONS-POLICY-S1 = CLOSED_WITH_NOTES`.
 
-## Actions policy: GitHub-owned actions only (S2)
+## Actions policy: third-party actions excluded (S2)
 
 On 22 November 2026 the owner restricted the repository's Actions permissions to selected actions,
 keeping SHA pinning: `allowed_actions: selected` with `github_owned_allowed: true`,
@@ -142,9 +142,10 @@ keeping SHA pinning: `allowed_actions: selected` with `github_owned_allowed: tru
 selected-actions list can only be set once `allowed_actions` is `selected`); both were made once,
 two seconds apart, with checks before, between and after. Before the writes the script required
 the S1 state, the reviewed workflow files, and no run in progress, queued, pending, waiting or
-requested (the last three were added after an independent review found them missing). Right after
-the first write the list already had the final values, so the window between the writes never had
-a narrower state. Observation until 29 November 2026:
+requested (the last three were added after an independent review found them missing). The first
+read after the initial write already showed the intended selected-actions list. No narrower
+configuration was observed, although the two-write transition was not atomic. Observation until
+29 November 2026:
 
 | Criterion | Result |
 |---|---|
@@ -154,9 +155,10 @@ a narrower state. Observation until 29 November 2026:
 | Dependabot version updates | Both weekly runs success |
 | Policy errors in logs and annotations | 0, with 35 runs, 39 jobs and 39 logs read |
 
-One `review-gate` run (`46275305384`) was cancelled with no jobs: three requests within 15 seconds
-replaced the pending run in the review gate's concurrency group, and the next run succeeded three
-seconds later. The observation was completed with a one-off variant of the observer that lists a
+One `review-gate` run (`46275305384`, created 14:53:24 UTC) was cancelled with no jobs. This is
+consistent with GitHub's concurrency behaviour, where a newer request replaces the pending run in a
+group: three requests arrived within 15 seconds, and the next run was created at 14:53:27 UTC and
+completed successfully at 14:53:50 UTC. The observation was completed with a one-off variant of the observer that lists a
 cancelled run without jobs instead of stopping; the reviewer accepted it for that run only, and the
 variant is not a new version of the observer. Dependabot's first pull request after the policies
 (PR #12, a pip update) passed the six CI checks and reached the review gate.

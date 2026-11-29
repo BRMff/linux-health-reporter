@@ -38,8 +38,9 @@ The JSON schema is described in [docs/schema.md](docs/schema.md).
   decision (RR4, PR #9).
 - The repository's Actions permissions require full-length commit SHAs
   (20 November 2026); Dependabot's own jobs are exempt, as GitHub documents.
-- The repository's Actions permissions allow only actions created by GitHub
-  (22 November 2026), still pinned by full SHA.
+- The repository's Actions permissions exclude third-party actions: only
+  GitHub-owned and owner-local actions are allowed (22 November 2026), still
+  pinned by full SHA.
 
 ## [0.2.0] — 2026-11-01
 

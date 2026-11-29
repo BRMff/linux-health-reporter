@@ -173,10 +173,11 @@ Each step was a separate owner action, authorised separately.
 ## GitHub Actions policy
 
 Since 20 November 2026 the repository's Actions permissions require every action to be pinned
-to a full-length commit SHA (`sha_pinning_required: true`). Since 22 November 2026 they also allow
-only actions created by GitHub (`allowed_actions: selected`, `github_owned_allowed: true`,
-`verified_allowed: false`, no extra patterns); actions in the owner's own repositories also stay
-allowed, as GitHub documents. A third-party action is refused even in an approved pull request. A
+to a full-length commit SHA (`sha_pinning_required: true`). Since 22 November 2026 they also
+exclude third-party actions (`allowed_actions: selected`, `github_owned_allowed: true`,
+`verified_allowed: false`, no extra patterns): actions created by GitHub stay allowed, and so do,
+as GitHub documents, local actions and those in the owner's own repositories. A third-party action
+is refused even in an approved pull request. A
 workflow that references an action by tag, branch or short SHA fails, as GitHub documents (the
 blocking itself has not been exercised here), so new or updated workflows must use full SHAs, with
 the version in a comment, as the current ones do. Dependabot update proposals are expected to keep
@@ -188,7 +189,7 @@ documents, bypass Actions policy checks. The pull requests Dependabot opens run 
 workflows and are subject to the policy and to the review gate. Adding a third-party action
 would need a change to this policy, outside a pull request. Both changes and their observation are
 recorded in [governance-validation.md](governance-validation.md#actions-policy-sha-pinning-s1) and
-[the S2 section](governance-validation.md#actions-policy-github-owned-actions-only-s2).
+[the S2 section](governance-validation.md#actions-policy-third-party-actions-excluded-s2).
 
 ## Changing required checks
 
