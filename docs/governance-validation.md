@@ -22,6 +22,7 @@ documents the process, it does not prove it.
 | RR4 | This repository, PR #9 | The reconciler fix for RR4, after merge |
 | CLEANUP C1–C3 | Both sandboxes and this repository | Archiving the sandboxes; deleting the merged branches of PRs #8 and #9 |
 | ACTIONS-POLICY S1 | This repository | Requiring actions to be pinned to a full-length commit SHA |
+| ACTIONS-POLICY S2 | This repository | Allowing only GitHub-owned actions (`allowed_actions: selected`) |
 | CC-GUARDRAILS | This repository, PR #10; Claude Code on the owner's machine | The local Claude Code guard, the runtime contract test and the privacy pre-review subagent |
 
 The release-gate results show what the gate **detects**. They do not show what the production
@@ -129,8 +130,41 @@ production for this setting.
 Limits: the release gate was not exercised (no tag); the Dependency Graph job did not run (no
 manifest change); no deliberately unpinned action was run, so the blocking itself was not
 observed; the agent cannot read the Actions permissions, so the final state rests on the owner's
-before and after records. The next step (S2, `allowed_actions: selected`) is not applied.
+before and after records. The next step (S2, `allowed_actions: selected`) was not part of S1; see
+the next section.
 Ratified by the owner on 22 November 2026: `LHR-ACTIONS-POLICY-S1 = CLOSED_WITH_NOTES`.
+
+## Actions policy: GitHub-owned actions only (S2)
+
+On 22 November 2026 the owner restricted the repository's Actions permissions to selected actions,
+keeping SHA pinning: `allowed_actions: selected` with `github_owned_allowed: true`,
+`verified_allowed: false` and no extra patterns. The API needs two writes in that order (the
+selected-actions list can only be set once `allowed_actions` is `selected`); both were made once,
+two seconds apart, with checks before, between and after. Before the writes the script required
+the S1 state, the reviewed workflow files, and no run in progress, queued, pending, waiting or
+requested (the last three were added after an independent review found them missing). Right after
+the first write the list already had the final values, so the window between the writes never had
+a narrower state. Observation until 29 November 2026:
+
+| Criterion | Result |
+|---|---|
+| Scheduled `review-gate` runs | 21/21 success (19 scheduled, 2 from `workflow_run`) |
+| Scheduled `release-audit` runs | 7/7 success |
+| `tests.yml` (including `setup-python`) | Success on Dependabot's PR #12, without a manual dispatch |
+| Dependabot version updates | Both weekly runs success |
+| Policy errors in logs and annotations | 0, with 35 runs, 39 jobs and 39 logs read |
+
+One `review-gate` run (`46275305384`) was cancelled with no jobs: three requests within 15 seconds
+replaced the pending run in the review gate's concurrency group, and the next run succeeded three
+seconds later. The observation was completed with a one-off variant of the observer that lists a
+cancelled run without jobs instead of stopping; the reviewer accepted it for that run only, and the
+variant is not a new version of the observer. Dependabot's first pull request after the policies
+(PR #12, a pip update) passed the six CI checks and reached the review gate.
+
+Limits: no third-party action was run, so the blocking itself was not observed; the release gate
+was not exercised (no tag); the Dependency Graph job did not run; the final state rests on the
+owner's records. Ratified by the owner on 29 November 2026:
+`LHR-ACTIONS-POLICY-S2 = CLOSED_WITH_NOTES`.
 
 ## Claude Code guardrails (PR #10)
 
@@ -188,6 +222,9 @@ Packages kept by the owner outside the repository (SHA256 of each ZIP):
 | Actions policy S1 preparation (C2, run) | `8b85652babdb6f182fe0cc05920bcd98980b46e822a750a043c67bb861c92e46` |
 | Actions policy S1 observation | `e87f443a20b906aad015f23adb753d097e53632aef6d82ee5457aa2b88353e24` |
 | Actions policy S1 observation, addendum C4 | `d7f26a1358afa430babbcaf33f299a36fd9ba39b99acd6379e2876bfdfca4cc7` |
+| Actions policy S2 preparation | `24aed3d09466443e0b2b540d0212f2d31592c05e487732ef919ac8544421886c` |
+| Actions policy S2 preparation (C1, run) | `36c1924eb33bcd44a37a0edefda5186128b6274e606884cf5bb09300c6c32a41` |
+| Actions policy S2 observation | `15fedbc0af33ef15cf0045d4fcbec3cb88a55655e879587f109bf2515150d79b` |
 | Claude Code guardrails candidate (C2, approved) | `6c287215d6f2f59f5957bda9c4ab43fa0cee20b2ae374aa3a09965cb036a33a8` |
 | Claude Code guardrails after merge | `e2c064dbe2d8f0288e170d375af159e1edb40593f3c3ecb7ec930e94dc80cf92` |
 

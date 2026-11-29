@@ -173,18 +173,22 @@ Each step was a separate owner action, authorised separately.
 ## GitHub Actions policy
 
 Since 20 November 2026 the repository's Actions permissions require every action to be pinned
-to a full-length commit SHA (`sha_pinning_required: true`; `allowed_actions` stays `all`). A
+to a full-length commit SHA (`sha_pinning_required: true`). Since 22 November 2026 they also allow
+only actions created by GitHub (`allowed_actions: selected`, `github_owned_allowed: true`,
+`verified_allowed: false`, no extra patterns); actions in the owner's own repositories also stay
+allowed, as GitHub documents. A third-party action is refused even in an approved pull request. A
 workflow that references an action by tag, branch or short SHA fails, as GitHub documents (the
 blocking itself has not been exercised here), so new or updated workflows must use full SHAs, with
 the version in a comment, as the current ones do. Dependabot update proposals are expected to keep
-that format; as of 22 November 2026, no new Dependabot pull request had been opened after the
-policy change.
+that format; as of 29 November 2026, the only Dependabot pull request opened after the policy
+changes (PR #12) updates a pip dependency, not an action.
 
 Dependabot's own jobs are an exception: they use `github/dependabot-action@main` and, as GitHub
 documents, bypass Actions policy checks. The pull requests Dependabot opens run the normal
-workflows and are subject to the policy and to the review gate. Restricting `allowed_actions` to
-selected actions is a possible next step, not applied. The change and its observation are recorded
-in [governance-validation.md](governance-validation.md#actions-policy-sha-pinning-s1).
+workflows and are subject to the policy and to the review gate. Adding a third-party action
+would need a change to this policy, outside a pull request. Both changes and their observation are
+recorded in [governance-validation.md](governance-validation.md#actions-policy-sha-pinning-s1) and
+[the S2 section](governance-validation.md#actions-policy-github-owned-actions-only-s2).
 
 ## Changing required checks
 
