@@ -1,6 +1,7 @@
 # Weekly update proposals only. Dependabot opens pull requests; nothing is
-# merged automatically. The main-branch ruleset still requires a pull request
-# and the six CI checks, and the owner decides on every merge.
+# merged automatically. The main-branch ruleset requires six CI checks plus the
+# `review-gate` status, which needs the owner's `review:passed` label on the
+# current head of the pull request.
 version: 2
 updates:
   # Actions are pinned by full commit SHA with the version in a comment.
