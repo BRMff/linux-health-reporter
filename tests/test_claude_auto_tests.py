@@ -345,8 +345,10 @@ class ExecutionTest(AutoTestsBase):
             with self.subTest(case=name):
                 rc, out, err = self.call("post-edit", self.payload(), launcher=lambda *_a, r=result: r)
                 self.assertNotRun("post-edit", rc, out, err, "")
-        ok_but_rc = ({"state": "ran", "ok": True, "tests_run": 3, "failures": 0, "errors": 0}, "out", 1)
+        ok_but_rc = ({"state": "ran", "ok": True, "tests_run": 3, "executed": 3, "failures": 0, "errors": 0}, "out", 1)
         self.assertEqual(2, self.call("post-edit", self.payload(), launcher=lambda *_a: ok_but_rc)[0])
+        ok_rc0 = ({"state": "ran", "ok": True, "tests_run": 3, "executed": 3, "failures": 0, "errors": 0}, "out", 0)
+        self.assertEqual((0, "", ""), self.call("post-edit", self.payload(), launcher=lambda *_a: ok_rc0))
         zero = ({"state": "ran", "ok": True, "tests_run": 0, "failures": 0, "errors": 0}, "out", 0)
         self.assertEqual(2, self.call("post-edit", self.payload(), launcher=lambda *_a: zero)[0])
         probe = ({"state": "containment_failed", "probe": {"network_blocked": False, "fds": [0]}}, "", 0)
@@ -445,10 +447,109 @@ class ExecutionTest(AutoTestsBase):
                         f"40 36 0:2 / {self.root} rw - ext4 /dev/x rw\n"
                         f"41 40 0:3 / {self.root}/with\\040space rw - tmpfs t rw\n"
                         f"42 36 0:4 / {self.root}-sibling rw - tmpfs t rw\n", encoding="utf-8")
-        self.assertEqual([self.root + "/with space"], self.hook.nested_mounts(self.root, str(info)))
+        self.assertEqual([self.root + "/with space"], self.hook.nested_mounts([self.root], str(info)))
+        # the same parser serves the in-sandbox probe (tops /src and /usr): synthetic table, no privileges needed
+        info.write_text("1 0 0:1 / / rw - tmpfs t rw\n2 1 0:2 / /usr ro - ext4 x ro\n3 2 0:3 / /usr/lib/x ro - t t ro\n"
+                        "4 1 0:4 / /src ro - ext4 x ro\n5 4 0:5 / /src/.git/m ro - t t ro\n6 1 0:6 / /srcx ro - t t ro\n",
+                        encoding="utf-8")
+        self.assertEqual(["/usr/lib/x", "/src/.git/m"], self.hook.nested_mounts(["/src", "/usr"], str(info)))
+        for bad in ("", "1 0 0:1 /\n"):
+            with self.subTest(mountinfo=bad):
+                info.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.hook.nested_mounts(["/src"], str(info))
+        with self.assertRaises(OSError):
+            self.hook.nested_mounts(["/src"], str(info) + ".missing")
         with mock.patch.object(self.hook, "nested_mounts", return_value=["x"]):
             self.assertNotRun("post-edit", *self.call("post-edit", self.payload(), launcher=PolicyTest.fail_launcher),
                               "nested mount")
+        with mock.patch.object(self.hook, "nested_mounts", side_effect=OSError("synthetic")):
+            self.assertNotRun("post-edit", *self.call("post-edit", self.payload(), launcher=PolicyTest.fail_launcher),
+                              "cannot read the mount table")
+
+    def test_incomplete_scan_of_the_checkout_is_refused(self):
+        """C2: a path that cannot be inspected but may be reachable makes the scan incomplete (refusal); one that
+        is unreachable by path (no search permission) does not. Simulated with mocks: the workspace runs as root."""
+        self.make_project()
+        locked = os.path.join(self.root, "tests", "locked")
+        os.makedirs(locked)
+        Path(locked, "f").write_text("", encoding="utf-8")
+        real_lstat, real_access, real_scandir = os.lstat, os.access, os.scandir
+
+        def lstat(path, *a, **k):
+            if str(path).startswith(locked + os.sep):
+                raise PermissionError(13, "synthetic", str(path))
+            return real_lstat(path, *a, **k)
+
+        def scandir(path="."):
+            if str(path) == locked:
+                raise PermissionError(13, "synthetic", str(path))
+            return real_scandir(path)
+
+        def lstat_eio(path, *a, **k):
+            if str(path).startswith(locked + os.sep):
+                raise OSError(5, "synthetic I/O error", str(path))
+            return real_lstat(path, *a, **k)
+
+        for name, patches, refused in (
+                ("entry not statable, parent searchable", {"lstat": lstat}, True),
+                ("entry I/O error (never read as unreachable)",
+                 {"lstat": lstat_eio, "access": lambda p, m: p != locked and real_access(p, m)}, True),
+                ("entry not statable, parent not searchable", {"lstat": lstat, "access": lambda p, m: p != locked and real_access(p, m)}, False),
+                ("directory not listable but searchable", {"scandir": scandir}, True),
+                ("directory neither listable nor searchable", {"scandir": scandir, "access": lambda p, m: p != locked and real_access(p, m)}, False)):
+            with self.subTest(case=name), mock.patch.multiple(os, **patches):
+                special, incomplete = self.hook.scan_special([self.root])
+                self.assertEqual(refused, bool(incomplete), incomplete)
+                self.assertEqual([], special)
+        with mock.patch.object(os, "lstat", lstat):
+            self.assertNotRun("post-edit", *self.call("post-edit", self.payload(), launcher=PolicyTest.fail_launcher),
+                              "could not inspect the whole checkout")
+        missing = self.hook.scan_special([os.path.join(self.root, "no-such-dir")])
+        self.assertTrue(missing[1], "a missing top is an incomplete scan")
+
+    def test_all_skipped_suite_is_not_a_pass(self):
+        skipped = ("import unittest\nclass T(unittest.TestCase):\n    @unittest.skip('synthetic')\n"
+                   "    def test_a(self):\n        pass\n")
+        self.make_project({"test_ok.py": skipped})
+        rc, out, err = self.call("post-edit", self.payload())
+        self.assertEqual(2, rc)
+        self.assertIn("no test was actually executed", err)
+        report, _out, _rc = self.hook.launch(lambda fd: [sys.executable, "-I", "-B", "-c", self.hook.RUNNER, self.root,
+                                                        "post-edit", ",".join(self.hook.FAST_EXCLUDED), "1", str(fd),
+                                                        "git"], time.monotonic() + 60)
+        self.assertEqual((1, 0, False), (report["tests_run"], report["executed"], report["ok"]), report)
+        only_skips = ({"state": "ran", "ok": True, "tests_run": 5, "executed": 0, "skipped": 5, "failures": 0,
+                       "errors": 0}, "", 0)
+        self.assertEqual(2, self.call("post-edit", self.payload(), launcher=lambda *_a: only_skips)[0])
+
+    def test_any_exceptional_exit_kills_the_sandbox(self):
+        """C2 (C-F03b): an unexpected error while reading (not only the timeout) terminates the launched process."""
+        token = "lhr-exc-" + hashlib.sha256(os.urandom(8)).hexdigest()[:12]
+        seen = {}
+
+        class Boom:
+            def __init__(self):
+                self.map = {}
+
+            def register(self, fileobj, events, data=None):
+                self.map[fileobj] = data
+
+            def get_map(self):
+                return self.map
+
+            def select(self, timeout=None):
+                seen["alive"] = _wait_for(lambda: _pids_with(token), 3)
+                raise RuntimeError("synthetic selector failure")
+
+            def close(self):
+                pass
+
+        with mock.patch.object(self.hook.selectors, "DefaultSelector", Boom), self.assertRaises(RuntimeError):
+            self.hook.launch(lambda fd: [sys.executable, "-c", "import time; time.sleep(60)", token],
+                             time.monotonic() + 30)
+        self.assertTrue(seen.get("alive"), "the process was never seen alive")
+        self.assertEqual({}, _remaining(token, 3))
 
     def test_not_enough_time_left(self):
         self.make_project()
@@ -759,6 +860,24 @@ class ContainmentIntegrationTest(AutoTestsBase):
             with self.assertRaises(self.hook.NotRun) as ctx:
                 self.contained("post-edit")
         self.assertIn("no_special_files_exposed", str(ctx.exception))
+
+    def test_unreadable_but_reachable_directory_is_refused(self):
+        self.make_project()
+        locked = os.path.join(self.root, "tests", "locked")
+        os.makedirs(os.path.join(locked, "inner"))
+        self.addCleanup(os.chmod, locked, 0o700)
+        os.chmod(locked, 0o100)                       # searchable, not listable: contents reachable by name
+        with self.assertRaises(self.hook.NotRun) as ctx:
+            self.contained("post-edit")
+        self.assertTrue(any(m in str(ctx.exception) for m in ("could not inspect", "exposed_scan_complete")),
+                        str(ctx.exception))
+        with mock.patch.object(self.hook, "check_exposed_checkout", lambda root: None):
+            with self.assertRaises(self.hook.NotRun) as ctx:
+                self.contained("post-edit")
+        self.assertIn("exposed_scan_complete", str(ctx.exception))
+        os.chmod(locked, 0o000)                       # neither: unreachable by path, the scan stays complete
+        outcome, detail = self.contained("post-edit")
+        self.assertEqual("passed", outcome, detail)
 
     def test_attacks_fail_inside_the_sandbox(self):
         attack = ATTACK_TEST % {"bait": str(self.bait), "sock": self.sock_path, "rlimits": self.hook.RLIMITS,

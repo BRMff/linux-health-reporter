@@ -15,7 +15,8 @@ Sandbox (see ``bwrap_argv``): a fresh tmpfs root with fixed, validated mount poi
 read-only; the checkout read-only at ``/src``; private ``/proc``, ``/dev`` and ``/tmp``; user, PID, network,
 IPC and UTS namespaces; no new user namespaces inside; all capabilities dropped; environment cleared and
 rebuilt from an allowlist (names AND values checked inside); stdin from /dev/null; only fds 0-2 and the report
-pipe are inherited; /tmp is a size-limited tmpfs; the runner sets hard resource limits before any test code runs.
+pipe are inherited; /tmp is a size-limited tmpfs; the runner sets hard PER-PROCESS resource limits before any test
+code runs (aggregate memory is not capped; see RLIMITS).
 The checkout and /usr must contain no sockets, FIFOs or device nodes and no nested mounts (checked on the host for
 the checkout and again inside the sandbox for /src and /usr): a read-only mount does not stop connect() to a socket.
 
@@ -89,8 +90,14 @@ OUT_KEEP = 64 * 1024                    # bytes of test output kept (the rest is
 REPORT_MAX = 64 * 1024                  # a larger report is invalid
 # Hard limits set by the runner inside the sandbox before any test code (capabilities are dropped, so they cannot
 # be raised again). NPROC counts the processes of the sandbox's user namespace.
-RLIMITS = (("RLIMIT_AS", 4 << 30), ("RLIMIT_FSIZE", 64 << 20), ("RLIMIT_NOFILE", 1024), ("RLIMIT_CPU", 300),
-           ("RLIMIT_CORE", 0), ("RLIMIT_NPROC", 256))
+# C2 (C1-R1 C-F03a): these are PER-PROCESS limits, not an aggregate budget. Aggregate memory is NOT capped (that
+# would need a cgroup); the bound is practical, not formal: at most NPROC processes, each at most RLIMIT_AS of
+# address space, for at most the hook's deadline, at nice 10, with the kernel OOM killer as the backstop.
+# Target (ffhp-87, HP EliteBook 640 G10): i5-1335U (12 threads), 16 GB RAM. The suites need about 1 process and
+# well under 300 MB (a few short-lived subprocesses in the hook's own tests); 64 processes x 2 GiB is far above
+# that need and the tmpfs is 256 MiB. Aggregate CPU is at most 12 threads x the deadline (75 s / 225 s).
+RLIMITS = (("RLIMIT_AS", 2 << 30), ("RLIMIT_FSIZE", 64 << 20), ("RLIMIT_NOFILE", 1024), ("RLIMIT_CPU", 300),
+           ("RLIMIT_CORE", 0), ("RLIMIT_NPROC", 64))
 NICE = 10
 
 
@@ -128,43 +135,78 @@ def opt_in_state(root):
     return "isolated"
 
 
-def special_files(top, limit=5):
-    """Sockets, FIFOs and device nodes under top (symlinks not followed); at most limit relative paths."""
-    found = []
-    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-        for name in dirnames + filenames:
-            path = os.path.join(dirpath, name)
-            try:
-                mode = os.lstat(path).st_mode
-            except OSError:
-                continue
-            if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
-                found.append(os.path.relpath(path, top))
-                if len(found) >= limit:
-                    return found
-    return found
-
-
-def nested_mounts(top, mountinfo="/proc/self/mountinfo"):
-    """Mount points strictly under top, from mountinfo (field 5, octal escapes decoded)."""
+# Shared by the host and the in-sandbox probe (prepended to RUNNER; defined on the host from the same text), so the
+# rules tested on the host are the rules applied inside. C2 (C1-R1 C-F04 residual): an incomplete scan is never a
+# clean scan. A directory that cannot be listed is acceptable only if it is not searchable (no x permission) for this
+# user: then nothing under it can be reached by path either. A listable-but-unsearchable directory (r without x) is
+# acceptable for the same reason. Any other error makes the scan incomplete.
+SHARED = r'''
+import errno as _errno, os as _os, stat as _stat
+def scan_special(tops, limit=5):
+    """Return (special, incomplete): sockets, FIFOs and device nodes under tops (symlinks not followed), and the
+    paths that could not be inspected although they may be reachable."""
+    special, incomplete = [], []
+    def onerror(exc):
+        path = getattr(exc, "filename", None)
+        if isinstance(exc, PermissionError) and path and not _os.access(path, _os.X_OK):
+            return                                   # not searchable (itself or an ancestor): unreachable by path
+        incomplete.append(str(path))
+    for top in tops:
+        if not _os.path.isdir(top) or _os.path.islink(top):
+            incomplete.append(top)
+            continue
+        for dirpath, dirnames, filenames in _os.walk(top, onerror=onerror, followlinks=False):
+            searchable = _os.access(dirpath, _os.X_OK)
+            for name in dirnames + filenames:
+                path = _os.path.join(dirpath, name)
+                try:
+                    mode = _os.lstat(path).st_mode
+                except PermissionError:
+                    if not searchable:
+                        continue                     # parent not searchable: entry unreachable by path
+                    incomplete.append(path)
+                    continue
+                except OSError:
+                    incomplete.append(path)
+                    continue
+                if _stat.S_ISSOCK(mode) or _stat.S_ISFIFO(mode) or _stat.S_ISCHR(mode) or _stat.S_ISBLK(mode):
+                    special.append(path)
+    return special[:limit], incomplete[:limit]
+def nested_mounts(tops, mountinfo="/proc/self/mountinfo"):
+    """Mount points strictly under any of tops (field 5 of mountinfo, octal escapes decoded). Read errors and
+    malformed lines raise: an unreadable mount table is never an empty one."""
     out = []
     with open(mountinfo, encoding="utf-8") as fh:
-        for line in fh:
-            fields = line.split()
-            if len(fields) > 4:
-                point = fields[4].encode().decode("unicode_escape")
-                if point.startswith(top.rstrip("/") + "/"):
-                    out.append(point)
+        lines = fh.read().splitlines()
+    if not lines:
+        raise ValueError("empty mountinfo")
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            raise ValueError("malformed mountinfo line")
+        point = fields[4].encode().decode("unicode_escape")
+        if any(point.startswith(top.rstrip("/") + "/") for top in tops):
+            out.append(point)
     return out
+'''
+exec(compile(SHARED, __file__ + ":SHARED", "exec"))   # defines scan_special and nested_mounts on the host
 
 
 def check_exposed_checkout(root):
     """C-F04: the checkout is exposed read-only at /src, but a read-only mount does not stop connect() to a socket
-    or open() of a FIFO, and nested mounts would bring other trees in. Refuse all of them."""
-    special = special_files(root)
+    or open() of a FIFO, and nested mounts would bring other trees in. Refuse all of them, and refuse when the
+    checkout or the mount table cannot be fully inspected."""
+    special, incomplete = scan_special([root])
+    if incomplete:
+        raise NotRun("could not inspect the whole checkout (unreadable but reachable paths): "
+                     + ", ".join(os.path.relpath(p, root) if p.startswith(root) else p for p in incomplete))
     if special:
-        raise NotRun("the checkout contains sockets, FIFOs or device nodes: " + ", ".join(special))
-    mounts = nested_mounts(root)
+        raise NotRun("the checkout contains sockets, FIFOs or device nodes: "
+                     + ", ".join(os.path.relpath(p, root) for p in special))
+    try:
+        mounts = nested_mounts([root])
+    except (OSError, ValueError) as exc:
+        raise NotRun(f"cannot read the mount table ({type(exc).__name__})") from None
     if mounts:
         raise NotRun(f"the checkout contains {len(mounts)} nested mount(s)")
 
@@ -324,22 +366,16 @@ if root == "/src":
     if not probe["env_allowlist"]:                      # names only, never values
         rep["env_diag"] = {"unexpected": env_unexpected[:20], "missing": env_missing, "wrong_value": env_wrong}
     probe["resource_limits"] = limits_ok and all(resource.getrlimit(getattr(resource, n)) == (v, v) for n, v in %(rlimits)r)
-    specials = []
-    for top in ("/src", "/usr"):
-        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-            for name in dirnames + filenames:
-                try:
-                    m = os.lstat(os.path.join(dirpath, name)).st_mode
-                except OSError:
-                    continue
-                if stat.S_ISSOCK(m) or stat.S_ISFIFO(m) or stat.S_ISCHR(m) or stat.S_ISBLK(m):
-                    specials.append(os.path.join(dirpath, name))
+    specials, incomplete = scan_special(["/src", "/usr"])
+    probe["exposed_scan_complete"] = not incomplete
     probe["no_special_files_exposed"] = not specials
-    if specials:
-        rep["special_files"] = specials[:5]
-    points = [l.split()[4] for l in open("/proc/self/mountinfo") if len(l.split()) > 4]
-    nested = [p for p in points if p.startswith(("/src/", "/usr/"))]
-    probe["no_nested_mounts"] = not nested
+    if specials or incomplete:
+        rep["exposed_scan"] = {"special": specials, "incomplete": incomplete}
+    try:
+        nested = nested_mounts(["/src", "/usr"])
+        probe["no_nested_mounts"] = not nested
+    except (OSError, ValueError):
+        nested, probe["no_nested_mounts"] = ["<mount table unreadable>"], False
     if nested:
         rep["nested_mounts"] = nested[:5]
     rep["probe"] = probe
@@ -389,9 +425,11 @@ if loader.errors or broken:
 if not kept:
     done(state="empty_suite")
 result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(unittest.TestSuite(kept))
-done(state="ran", tests_run=result.testsRun, failures=len(result.failures), errors=len(result.errors),
-     skipped=len(result.skipped), ok=result.wasSuccessful() and result.testsRun > 0)
+executed = result.testsRun - len(result.skipped)
+done(state="ran", tests_run=result.testsRun, executed=executed, failures=len(result.failures),
+     errors=len(result.errors), skipped=len(result.skipped), ok=result.wasSuccessful() and executed > 0)
 ''' % {"env": list(ENV_ALLOW), "rlimits": RLIMITS, "nice": NICE}
+RUNNER = SHARED + RUNNER
 
 
 # ---------------------------------------------------------------- execution (host side)
@@ -458,10 +496,11 @@ def launch(argv_for_fd, deadline):
     finally:
         os.close(w)
     out, raw, too_big = bytearray(), bytearray(), False
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ, "out")
-    sel.register(r, selectors.EVENT_READ, "report")
+    sel = None
     try:
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ, "out")
+        sel.register(r, selectors.EVENT_READ, "report")
         while sel.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -483,8 +522,13 @@ def launch(argv_for_fd, deadline):
         except subprocess.TimeoutExpired:
             terminate(proc)
             raise NotRun("the tests exceeded the time budget; the sandbox was killed") from None
+    except BaseException:
+        if proc.poll() is None:                       # C2 (C-F03b): any exceptional exit kills the sandbox
+            terminate(proc)
+        raise
     finally:
-        sel.close()
+        if sel is not None:
+            sel.close()
         proc.stdout.close()
         os.close(r)
     report = None
@@ -541,9 +585,12 @@ def run_contained(root, event, deadline, launcher=None, argv_builder=None):
         return "failed", f"test discovery problem ({state}): {json.dumps(report)[:500]}\n{tail(output)}"
     if state != "ran":
         raise NotRun(f"unexpected report state {state!r}")
-    if rc == 0 and report.get("ok") is True and report.get("tests_run", 0) > 0 \
+    executed = report.get("executed", 0)
+    if rc == 0 and report.get("ok") is True and isinstance(executed, int) and executed > 0 \
             and report.get("failures") == 0 and report.get("errors") == 0:
-        return "passed", f"{report['tests_run']} tests passed ({report.get('skipped', 0)} skipped)"
+        return "passed", f"{executed} tests executed and passed ({report.get('skipped', 0)} skipped)"
+    if report.get("failures") == 0 and report.get("errors") == 0 and not executed:
+        return "failed", f"no test was actually executed (all {report.get('skipped', 0)} skipped): not a pass"
     return "failed", tail(output)
 
 

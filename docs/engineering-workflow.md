@@ -53,13 +53,13 @@ The repository ships project settings for Claude Code in `.claude/`. They apply 
     - fresh tmpfs root with fixed mount points only; `/usr` and the checkout (at `/src`) read-only; private `/proc`, `/dev` and `/tmp`;
     - user, PID, network, IPC and UTS namespaces; no new user namespaces inside; all capabilities dropped;
     - environment rebuilt from an allowlist, so `$HOME`, credentials, `/run` and host sockets are not visible. Inside the sandbox, the names and values are checked; on a mismatch, only the variable names are reported;
-    - hard resource limits (address space, file size, open files, CPU time, processes) and a 256 MiB `/tmp`;
-    - the checkout and `/usr` must hold no sockets, FIFOs, device nodes or nested mounts, because a read-only mount does not stop `connect()` to a socket;
+    - hard resource limits **per process** (2 GiB address space, 64 MiB file size, 1024 open files, 300 s CPU) and at most 64 processes, plus a 256 MiB `/tmp`. Aggregate memory is not capped, because that would need a cgroup. The practical bound is the process count, the hook's deadline, nice 10 and the kernel OOM killer; the suites use about one process and well under 300 MB;
+    - the checkout and `/usr` must hold no sockets, FIFOs, device nodes or nested mounts, because a read-only mount does not stop `connect()` to a socket. A scan that cannot inspect a reachable path refuses; only paths that are unreachable for lack of search permission are skipped;
     - `git` runs inside the sandbox too.
   - **Limits:**
     - one run per checkout at a time;
     - a monotonic deadline that keeps time for killing the sandbox, including descendants that called `setsid()`;
-    - an empty suite, a discovery error or a missing report is never a pass;
+    - an empty suite, an all-skipped suite, a discovery error or a missing report is never a pass;
     - tests that did not run are reported as such.
   - **CVE-2026-87766** (bubblewrap: files created outside the sandbox through symlinks while it is set up) is **not fixed** in Ubuntu 24.04's `bubblewrap 0.9.0-1ubuntu0.3`, where the fix was reverted. It is mitigated by design: nothing is created under a tree mounted from the host. It is not corrected.
   - **This is local feedback.** It does not replace CI or the owner review gate, and a passing run is not evidence that the code is safe.
