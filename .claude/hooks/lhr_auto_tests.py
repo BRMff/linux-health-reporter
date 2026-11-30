@@ -14,7 +14,10 @@ OFF by default. The tests run only when ALL of the following hold; otherwise not
 Sandbox (see ``bwrap_argv``): a fresh tmpfs root with fixed, validated mount points only; ``/usr``
 read-only; the checkout read-only at ``/src``; private ``/proc``, ``/dev`` and ``/tmp``; user, PID, network,
 IPC and UTS namespaces; no new user namespaces inside; all capabilities dropped; environment cleared and
-rebuilt from an allowlist; stdin from /dev/null; only fds 0-2 and the report pipe are inherited.
+rebuilt from an allowlist (names AND values checked inside); stdin from /dev/null; only fds 0-2 and the report
+pipe are inherited; /tmp is a size-limited tmpfs; the runner sets hard resource limits before any test code runs.
+The checkout and /usr must contain no sockets, FIFOs or device nodes and no nested mounts (checked on the host for
+the checkout and again inside the sandbox for /src and /usr): a read-only mount does not stop connect() to a socket.
 
 CVE-2026-87766 (bubblewrap, symlink traversal through /oldroot while the sandbox is being set up) is
 fixed upstream in 0.12.0 but the fix was reverted in Ubuntu 24.04 (0.9.0-1ubuntu0.3). It is NOT fixed
@@ -41,6 +44,7 @@ import fcntl
 import hashlib
 import json
 import os
+import selectors
 import signal
 import stat
 import subprocess
@@ -72,12 +76,22 @@ MIN_RUN = 5.0             # do not start a run with less time than this
 # Sandbox layout: (operation, host source or None, destination). Destinations are fixed; see validate_layout.
 ALLOWED_DESTS = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/proc", "/dev", "/tmp", SRC)
 MERGED_USR = (("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64"), ("/sbin", "usr/sbin"))
+# PWD: bwrap's --clearenv keeps PWD ("Unset all environment variables, except for PWD and any that are subsequently
+# set by --setenv", bwrap(1)); it is set explicitly here so that the expected environment is exact (C-F01).
 ENV_ALLOW = (
-    ("PATH", "/usr/bin:/bin"), ("HOME", "/tmp"), ("TMPDIR", "/tmp"), ("LANG", "C.UTF-8"),
+    ("PATH", "/usr/bin:/bin"), ("HOME", "/tmp"), ("TMPDIR", "/tmp"), ("LANG", "C.UTF-8"), ("PWD", SRC),
     ("PYTHONDONTWRITEBYTECODE", "1"), ("PYTHONNOUSERSITE", "1"), (CHILD_MARK, "1"),
     ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"),
 )
 NAMESPACE_FLAGS = ("--unshare-user", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts")
+TMP_SIZE = 256 * 1024 * 1024            # bytes for the sandbox's /tmp (bwrap --size)
+OUT_KEEP = 64 * 1024                    # bytes of test output kept (the rest is read and discarded)
+REPORT_MAX = 64 * 1024                  # a larger report is invalid
+# Hard limits set by the runner inside the sandbox before any test code (capabilities are dropped, so they cannot
+# be raised again). NPROC counts the processes of the sandbox's user namespace.
+RLIMITS = (("RLIMIT_AS", 4 << 30), ("RLIMIT_FSIZE", 64 << 20), ("RLIMIT_NOFILE", 1024), ("RLIMIT_CPU", 300),
+           ("RLIMIT_CORE", 0), ("RLIMIT_NPROC", 256))
+NICE = 10
 
 
 class NotRun(Exception):
@@ -112,6 +126,47 @@ def opt_in_state(root):
         raise NotRun(f"{OPT_IN_NAME} must contain exactly: {' / '.join(OPT_IN_LINES)} "
                      "(only isolated containment is authorised)")
     return "isolated"
+
+
+def special_files(top, limit=5):
+    """Sockets, FIFOs and device nodes under top (symlinks not followed); at most limit relative paths."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError:
+                continue
+            if stat.S_ISSOCK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+                found.append(os.path.relpath(path, top))
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+def nested_mounts(top, mountinfo="/proc/self/mountinfo"):
+    """Mount points strictly under top, from mountinfo (field 5, octal escapes decoded)."""
+    out = []
+    with open(mountinfo, encoding="utf-8") as fh:
+        for line in fh:
+            fields = line.split()
+            if len(fields) > 4:
+                point = fields[4].encode().decode("unicode_escape")
+                if point.startswith(top.rstrip("/") + "/"):
+                    out.append(point)
+    return out
+
+
+def check_exposed_checkout(root):
+    """C-F04: the checkout is exposed read-only at /src, but a read-only mount does not stop connect() to a socket
+    or open() of a FIFO, and nested mounts would bring other trees in. Refuse all of them."""
+    special = special_files(root)
+    if special:
+        raise NotRun("the checkout contains sockets, FIFOs or device nodes: " + ", ".join(special))
+    mounts = nested_mounts(root)
+    if mounts:
+        raise NotRun(f"the checkout contains {len(mounts)} nested mount(s)")
 
 
 def check_mode(payload):
@@ -186,6 +241,8 @@ def bwrap_argv(root, runner_args):
             argv += ["--ro-bind", src, dest]
         elif op == "symlink":
             argv += ["--symlink", src, dest]
+        elif op == "tmpfs":
+            argv += ["--size", str(TMP_SIZE), "--tmpfs", dest]
         else:
             argv += [f"--{op}", dest]
     argv += ["--chdir", SRC, usr_program("/usr/bin/python3"), "-I", "-B", "-c", RUNNER, *runner_args,
@@ -207,10 +264,21 @@ def check_bwrap():
 # ---------------------------------------------------------------- runner (inside the sandbox)
 
 RUNNER = r'''
-import errno, json, os, socket, subprocess, sys, unittest
+import errno, json, os, resource, socket, stat, subprocess, sys, unittest
 root, event, excluded, need_git, rfd, gitbin = sys.argv[1], sys.argv[2], [m for m in sys.argv[3].split(",") if m], sys.argv[4] == "1", int(sys.argv[5]), sys.argv[6]
 rep = {"v": 1, "event": event}
 out = os.fdopen(rfd, "w")
+limits_ok = True
+if root == "/src":                       # only inside the sandbox (where NPROC counts the sandbox's own processes)
+    for name, value in %(rlimits)r:
+        try:
+            resource.setrlimit(getattr(resource, name), (value, value))
+        except (OSError, ValueError):
+            limits_ok = False
+    try:
+        os.nice(%(nice)r)
+    except OSError:
+        pass
 def done(**kw):
     rep.update(kw); out.write(json.dumps(rep)); out.flush(); sys.exit(0)
 def status(name):
@@ -248,7 +316,32 @@ if root == "/src":
     fds = sorted(n for n in (int(f) for f in os.listdir("/proc/self/fd")) if open_fd(n))  # drops listdir's own fd
     probe["fds"] = fds
     probe["only_expected_fds"] = set(fds) <= {0, 1, 2, rfd}
-    probe["env_allowlist"] = sorted(os.environ) == sorted(%(env_keys)r)
+    expected = dict(%(env)r)
+    env_unexpected = sorted(k for k in os.environ if k not in expected)
+    env_missing = sorted(k for k in expected if k not in os.environ)
+    env_wrong = sorted(k for k in expected if k in os.environ and os.environ[k] != expected[k])
+    probe["env_allowlist"] = not (env_unexpected or env_missing or env_wrong)
+    if not probe["env_allowlist"]:                      # names only, never values
+        rep["env_diag"] = {"unexpected": env_unexpected[:20], "missing": env_missing, "wrong_value": env_wrong}
+    probe["resource_limits"] = limits_ok and all(resource.getrlimit(getattr(resource, n)) == (v, v) for n, v in %(rlimits)r)
+    specials = []
+    for top in ("/src", "/usr"):
+        for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+            for name in dirnames + filenames:
+                try:
+                    m = os.lstat(os.path.join(dirpath, name)).st_mode
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(m) or stat.S_ISFIFO(m) or stat.S_ISCHR(m) or stat.S_ISBLK(m):
+                    specials.append(os.path.join(dirpath, name))
+    probe["no_special_files_exposed"] = not specials
+    if specials:
+        rep["special_files"] = specials[:5]
+    points = [l.split()[4] for l in open("/proc/self/mountinfo") if len(l.split()) > 4]
+    nested = [p for p in points if p.startswith(("/src/", "/usr/"))]
+    probe["no_nested_mounts"] = not nested
+    if nested:
+        rep["nested_mounts"] = nested[:5]
     rep["probe"] = probe
     if not all(v for k, v in probe.items() if k != "fds"):
         done(state="containment_failed")
@@ -298,7 +391,7 @@ if not kept:
 result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(unittest.TestSuite(kept))
 done(state="ran", tests_run=result.testsRun, failures=len(result.failures), errors=len(result.errors),
      skipped=len(result.skipped), ok=result.wasSuccessful() and result.testsRun > 0)
-''' % {"env_keys": [k for k, _ in ENV_ALLOW]}
+''' % {"env": list(ENV_ALLOW), "rlimits": RLIMITS, "nice": NICE}
 
 
 # ---------------------------------------------------------------- execution (host side)
@@ -350,29 +443,56 @@ def terminate(proc):
 
 
 def launch(argv_for_fd, deadline):
-    """Run the command with a report pipe. argv_for_fd(fd) builds the argv for the pipe's write end, the only
-    descriptor passed besides 0-2 (close_fds). Returns (report or None, output text, returncode)."""
+    """Run the command with a report pipe; argv_for_fd(fd) builds the argv for the pipe's write end, the only
+    descriptor passed besides 0-2 (close_fds). Output and report are read concurrently under the same deadline:
+    at most OUT_KEEP bytes of output are kept (the rest is drained and discarded) and a report larger than
+    REPORT_MAX is invalid. Returns (report or None, output tail text, returncode)."""
     r, w = os.pipe()
     try:
         proc = subprocess.Popen(argv_for_fd(w), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, pass_fds=(w,), close_fds=True, start_new_session=True,
                                 env={"PATH": "/usr/bin:/bin"})
+    except BaseException:
+        os.close(r)
+        raise
     finally:
         os.close(w)
+    out, raw, too_big = bytearray(), bytearray(), False
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "out")
+    sel.register(r, selectors.EVENT_READ, "report")
     try:
-        out, _ = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        terminate(proc)
-        if proc.stdout:
-            proc.stdout.close()
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                terminate(proc)
+                raise NotRun("the tests exceeded the time budget; the sandbox was killed")
+            for key, _ in sel.select(timeout=min(remaining, 1.0)):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                elif key.data == "out":
+                    out += chunk
+                    del out[:-OUT_KEEP]
+                elif len(raw) + len(chunk) > REPORT_MAX:
+                    too_big = True
+                else:
+                    raw += chunk
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            terminate(proc)
+            raise NotRun("the tests exceeded the time budget; the sandbox was killed") from None
+    finally:
+        sel.close()
+        proc.stdout.close()
         os.close(r)
-        raise NotRun("the tests exceeded the time budget; the sandbox was killed") from None
-    with os.fdopen(r, "rb") as fh:
-        raw = fh.read(1_000_000)
-    try:
-        report = json.loads(raw.decode("utf-8")) if raw else None
-    except ValueError:
-        report = None
+    report = None
+    if raw and not too_big:
+        try:
+            report = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            report = None
     return report, out.decode("utf-8", "replace"), proc.returncode
 
 
@@ -399,6 +519,7 @@ def run_contained(root, event, deadline, launcher=None, argv_builder=None):
     else:                                             # tests only: injected fake sandbox, no isolation
         argv_for_fd = lambda fd: [sys.executable, "-I", "-B", "-c", RUNNER, root, event, excluded, "1", str(fd),  # noqa: E731
                                   "git"]
+    check_exposed_checkout(root)
     if deadline - time.monotonic() < MIN_RUN:
         raise NotRun("not enough time left before the hook timeout")
     report, output, rc = launcher(argv_for_fd, deadline)
@@ -407,7 +528,9 @@ def run_contained(root, event, deadline, launcher=None, argv_builder=None):
     state = report.get("state")
     if state == "containment_failed":
         bad = sorted(k for k, v in report.get("probe", {}).items() if k != "fds" and not v)
-        raise NotRun("containment not verified inside the sandbox: " + ", ".join(bad))
+        diag = report.get("env_diag")
+        extra = f" (environment names: {json.dumps(diag)})" if diag else ""
+        raise NotRun("containment not verified inside the sandbox: " + ", ".join(bad) + extra)
     if state == "no_changes":
         return "no_changes", ""
     if state == "optin_tracked":

@@ -52,7 +52,9 @@ The repository ships project settings for Claude Code in `.claude/`. They apply 
   - **The sandbox:**
     - fresh tmpfs root with fixed mount points only; `/usr` and the checkout (at `/src`) read-only; private `/proc`, `/dev` and `/tmp`;
     - user, PID, network, IPC and UTS namespaces; no new user namespaces inside; all capabilities dropped;
-    - environment rebuilt from an allowlist, so `$HOME`, credentials, `/run` and host sockets are not visible;
+    - environment rebuilt from an allowlist, so `$HOME`, credentials, `/run` and host sockets are not visible. Inside the sandbox, the names and values are checked; on a mismatch, only the variable names are reported;
+    - hard resource limits (address space, file size, open files, CPU time, processes) and a 256 MiB `/tmp`;
+    - the checkout and `/usr` must hold no sockets, FIFOs, device nodes or nested mounts, because a read-only mount does not stop `connect()` to a socket;
     - `git` runs inside the sandbox too.
   - **Limits:**
     - one run per checkout at a time;

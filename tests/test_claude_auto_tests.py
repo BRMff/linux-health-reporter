@@ -39,6 +39,52 @@ FAILING = ("import unittest\nclass T(unittest.TestCase):\n    def test_bad(self)
            "        self.assertEqual(1, 2, 'synthetic failure')\n")
 
 
+def _pids_with(token):
+    """Host pids whose command line contains token, with their session id (from /proc/<pid>/stat)."""
+    found = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if token.encode() in Path("/proc", pid, "cmdline").read_bytes():
+                stat_fields = Path("/proc", pid, "stat").read_text().rsplit(")", 1)[1].split()
+                found[int(pid)] = int(stat_fields[3])          # field 6 of stat: session id
+        except (OSError, IndexError, ValueError):
+            pass
+    return found
+
+
+def _run_in_thread(fn):
+    """Run fn() in a thread; return (thread, box) where box gets ("ok", value) or ("raised", exception)."""
+    import threading
+    box = {}
+
+    def target():
+        try:
+            box["result"] = ("ok", fn())
+        except BaseException as exc:                              # noqa: BLE001 - reported to the test
+            box["result"] = ("raised", exc)
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def _wait_for(predicate, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.1)
+    return predicate()
+
+
+def _remaining(token, timeout):
+    """Wait up to timeout for every process with token to disappear; return those still alive."""
+    _wait_for(lambda: not _pids_with(token), timeout)
+    return _pids_with(token)
+
+
 def _load_hook():
     spec = importlib.util.spec_from_file_location("lhr_auto_tests_under_test", HOOK_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -320,26 +366,89 @@ class ExecutionTest(AutoTestsBase):
         self.assertIn("hook error (RuntimeError)", json.loads(out)["systemMessage"])
 
     def test_timeout_kills_the_process_group(self):
+        """Fake sandbox: a grandchild in the runner's process group is seen alive, then killed by the timeout.
+        (Descendants that leave the group with setsid() need the PID namespace: Gate 2 integration test.)"""
         token = "lhr-synthetic-" + hashlib.sha256(os.urandom(8)).hexdigest()[:12]
         slow = ("import subprocess, sys, time, unittest\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
                 f"        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', '{token}'])\n"
                 "        time.sleep(120)\n")
-        self.make_project({"test_ok.py": slow, "test_review_gate_concurrency.py": PASSING})
+        self.make_project({"test_ok.py": slow})
         started = time.monotonic()
-        with mock.patch.object(self.hook, "MIN_RUN", 0.5), self.assertRaises(self.hook.NotRun) as ctx:
-            self.hook.run_contained(self.root, "post-edit", time.monotonic() + 2, launcher=self.hook.launch)
+        with mock.patch.object(self.hook, "MIN_RUN", 0.5):
+            thread, box = _run_in_thread(lambda: self.hook.run_contained(
+                self.root, "post-edit", time.monotonic() + 3, launcher=self.hook.launch))
+            seen = _wait_for(lambda: _pids_with(token), 3)
+            thread.join(30)
+        self.assertTrue(seen, "the grandchild never started: the timeout scenario did not run")
+        kind, value = box["result"]
+        self.assertEqual("raised", kind, value)
+        self.assertIsInstance(value, self.hook.NotRun)
+        self.assertIn("time budget", str(value))
+        self.assertLess(time.monotonic() - started, 3 + self.hook.TERM_GRACE + self.hook.KILL_WAIT + 3)
+        self.assertEqual({}, _remaining(token, 3))
+
+    def test_containment_message_names_environment_without_values(self):
+        self.make_project()
+        report = ({"state": "containment_failed", "probe": {"env_allowlist": False, "fds": [0]},
+                   "env_diag": {"unexpected": ["LHR_SYNTH_EXTRA"], "missing": [], "wrong_value": ["HOME"]}}, "", 0)
+        rc, out, err = self.call("post-edit", self.payload(), launcher=lambda *_a: report)
+        self.assertNotRun("post-edit", rc, out, err, "env_allowlist")
+        self.assertIn("LHR_SYNTH_EXTRA", out)
+        self.assertIn("HOME", out)
+
+    def test_output_is_bounded_and_fully_drained(self):
+        loud = ("import sys, unittest\nclass T(unittest.TestCase):\n    def test_loud(self):\n"
+                "        sys.stderr.write('y' * (20 * 1024 * 1024))\n")
+        self.make_project({"test_ok.py": loud})
+        outcome, _detail = self.hook.run_contained(self.root, "post-edit", time.monotonic() + 60,
+                                                  launcher=self.hook.launch)
+        self.assertEqual("passed", outcome)
+        report, output, rc = self.hook.launch(
+            lambda fd: [sys.executable, "-c", f"import os, sys\nsys.stdout.write('z' * (30 * 1024 * 1024))\n"
+                                              f"os.write({fd}, b'{{}}')"], time.monotonic() + 30)
+        self.assertEqual(0, rc)
+        self.assertEqual({}, report)
+        self.assertLessEqual(len(output), self.hook.OUT_KEEP)
+
+    def test_oversized_or_late_report_is_not_a_pass(self):
+        big = self.hook.REPORT_MAX + 10
+        report, _out, rc = self.hook.launch(
+            lambda fd: [sys.executable, "-c", f"import os\nos.write({fd}, b'[' + b'0,' * {big // 2} + b'0]')"],
+            time.monotonic() + 30)
+        self.assertEqual(0, rc)
+        self.assertIsNone(report)
+        started = time.monotonic()
+        with self.assertRaises(self.hook.NotRun) as ctx:
+            self.hook.launch(lambda fd: [sys.executable, "-c", "import time; time.sleep(60)"], time.monotonic() + 2)
         self.assertIn("time budget", str(ctx.exception))
         self.assertLess(time.monotonic() - started, 2 + self.hook.TERM_GRACE + self.hook.KILL_WAIT + 2)
-        time.sleep(0.5)
-        alive = []
-        for pid in os.listdir("/proc"):
-            if pid.isdigit():
-                try:
-                    if token.encode() in Path("/proc", pid, "cmdline").read_bytes():
-                        alive.append(pid)
-                except OSError:
-                    pass
-        self.assertEqual([], alive)
+
+    def test_sockets_and_fifos_in_the_checkout_are_refused(self):
+        self.make_project()
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        sock.bind(os.path.join(self.root, "tests", "synthetic.sock"))
+        for event in ("post-edit", "stop"):
+            with self.subTest(event=event):
+                self.assertNotRun(event, *self.call(event, self.payload(), launcher=PolicyTest.fail_launcher),
+                                  "sockets, FIFOs or device nodes")
+        sock.close()
+        os.unlink(os.path.join(self.root, "tests", "synthetic.sock"))
+        os.mkfifo(os.path.join(self.root, "linux_health_reporter", "synthetic.fifo"))
+        self.assertNotRun("post-edit", *self.call("post-edit", self.payload(), launcher=PolicyTest.fail_launcher),
+                          "synthetic.fifo")
+
+    def test_nested_mounts_under_the_checkout_are_refused(self):
+        self.make_project()
+        info = Path(self.root).parent / "mountinfo"
+        info.write_text(f"36 1 0:1 / / rw - ext4 /dev/x rw\n"
+                        f"40 36 0:2 / {self.root} rw - ext4 /dev/x rw\n"
+                        f"41 40 0:3 / {self.root}/with\\040space rw - tmpfs t rw\n"
+                        f"42 36 0:4 / {self.root}-sibling rw - tmpfs t rw\n", encoding="utf-8")
+        self.assertEqual([self.root + "/with space"], self.hook.nested_mounts(self.root, str(info)))
+        with mock.patch.object(self.hook, "nested_mounts", return_value=["x"]):
+            self.assertNotRun("post-edit", *self.call("post-edit", self.payload(), launcher=PolicyTest.fail_launcher),
+                              "nested mount")
 
     def test_not_enough_time_left(self):
         self.make_project()
@@ -390,6 +499,8 @@ class SandboxCommandTest(AutoTestsBase):
                           "--userns", "--userns2", "--add-seccomp-fd", "--cap-add", "--uid", "--as-pid-1"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, argv)
+        i = argv.index("--tmpfs")
+        self.assertEqual(["--size", str(self.hook.TMP_SIZE), "--tmpfs", "/tmp"], argv[i - 2:i + 2])
         cmd = argv[argv.index("--chdir") + 2:]
         self.assertEqual(["-I", "-B", "-c", self.hook.RUNNER], cmd[1:5])
 
@@ -400,6 +511,7 @@ class SandboxCommandTest(AutoTestsBase):
         for name in ("GH_TOKEN", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "HTTPS_PROXY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
             self.assertNotIn(name, env)
         self.assertEqual("/tmp", env["HOME"])
+        self.assertEqual("/src", env["PWD"], "bwrap --clearenv keeps PWD; it must be pinned to the checkout")
 
     def test_layout_is_minimal_fixed_and_flat(self):
         argv = self.argv()
@@ -503,7 +615,7 @@ class ConfigurationTest(AutoTestsBase):
                     for alias in node.names}
         imported |= {node.module.split(".")[0] for node in ast.walk(tree)
                      if isinstance(node, ast.ImportFrom) and node.module}
-        self.assertEqual({"__future__", "errno", "fcntl", "hashlib", "json", "os", "signal", "stat", "subprocess",
+        self.assertEqual({"__future__", "errno", "fcntl", "hashlib", "json", "os", "selectors", "signal", "stat", "subprocess",
                           "sys", "time"}, imported)
 
     def test_opt_in_is_ignored_by_git(self):
@@ -550,6 +662,25 @@ class Attack(unittest.TestCase):
         for key in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
             self.assertEqual(0, int(status[key].strip(), 16), key)
         self.assertEqual("1", status["NoNewPrivs"].strip())
+    def test_resource_limits_hold(self):
+        import resource
+        for name, value in %(rlimits)r:
+            self.assertEqual((value, value), resource.getrlimit(getattr(resource, name)), name)
+            with self.assertRaises((OSError, ValueError)):
+                resource.setrlimit(getattr(resource, name), (value + 1, value + 1))
+        with open("/tmp/big", "wb") as fh, self.assertRaises(OSError):
+            fh.truncate(65 << 20)
+        st = os.statvfs("/tmp")
+        self.assertLessEqual(st.f_blocks * st.f_frsize, %(tmp_size)r)
+        procs = []
+        try:
+            with self.assertRaises(OSError):
+                for _ in range(400):
+                    procs.append(subprocess.Popen(["/usr/bin/sleep", "60"]))
+            self.assertLess(len(procs), 300)
+        finally:
+            for p in procs:
+                p.kill(); p.wait()
     def test_environment_has_no_credentials(self):
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "LHR_SYNTHETIC_SECRET"):
             self.assertNotIn(key, os.environ)
@@ -598,8 +729,40 @@ class ContainmentIntegrationTest(AutoTestsBase):
         self.assertEqual({}, failed, report)
         self.assertEqual("ran", report["state"], report)
 
+    def test_unexpected_or_wrong_environment_is_refused_by_name_only(self):
+        self.make_project()
+
+        def hostile(root, args):
+            argv = self.hook.bwrap_argv(root, args)
+            i = argv.index("--chdir")
+            return argv[:i] + ["--setenv", "LHR_SYNTH_EXTRA", "synthetic-value-x9", "--setenv", "HOME", "/elsewhere-x9"] + argv[i:]
+
+        with self.assertRaises(self.hook.NotRun) as ctx:
+            self.hook.run_contained(self.root, "post-edit", time.monotonic() + 60, argv_builder=hostile)
+        text = str(ctx.exception)
+        self.assertIn("env_allowlist", text)
+        self.assertIn("LHR_SYNTH_EXTRA", text)
+        self.assertIn("HOME", text)
+        self.assertNotIn("synthetic-value-x9", text)
+        self.assertNotIn("elsewhere-x9", text)
+
+    def test_socket_in_the_checkout_is_refused_on_the_host_and_in_the_sandbox(self):
+        self.make_project()
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(os.path.join(self.root, "tests", "synthetic.sock"))
+        server.listen(1)
+        with self.assertRaises(self.hook.NotRun) as ctx:
+            self.contained("post-edit")
+        self.assertIn("sockets, FIFOs or device nodes", str(ctx.exception))
+        with mock.patch.object(self.hook, "check_exposed_checkout", lambda root: None):
+            with self.assertRaises(self.hook.NotRun) as ctx:
+                self.contained("post-edit")
+        self.assertIn("no_special_files_exposed", str(ctx.exception))
+
     def test_attacks_fail_inside_the_sandbox(self):
-        attack = ATTACK_TEST % {"bait": str(self.bait), "sock": self.sock_path}
+        attack = ATTACK_TEST % {"bait": str(self.bait), "sock": self.sock_path, "rlimits": self.hook.RLIMITS,
+                                "tmp_size": self.hook.TMP_SIZE}
         self.make_project({"test_attack.py": attack, "test_review_gate_concurrency.py": PASSING})
         before = self.bait_state()
         outcome, detail = self.contained("post-edit")
@@ -634,24 +797,24 @@ class ContainmentIntegrationTest(AutoTestsBase):
         self.assertEqual(before, self.bait_state())
 
     def test_timeout_kills_descendants_that_called_setsid(self):
+        """The descendant must be seen alive AS ITS OWN SESSION LEADER (setsid() succeeded, so it left the runner's
+        process group and session), the run must end by the TIME BUDGET (not by any other NotRun), and the
+        descendant must then be gone."""
         token = "lhr-setsid-" + hashlib.sha256(os.urandom(8)).hexdigest()[:12]
-        slow = ("import os, subprocess, sys, time, unittest\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
+        slow = ("import subprocess, sys, time, unittest\nclass T(unittest.TestCase):\n    def test_slow(self):\n"
                 "        subprocess.Popen([sys.executable, '-c', 'import os, time; os.setsid(); time.sleep(300)', "
-                f"'{token}'], start_new_session=True)\n"
+                f"'{token}'])\n"
                 "        time.sleep(300)\n")
-        self.make_project({"test_ok.py": slow, "test_review_gate_concurrency.py": PASSING})
-        with self.assertRaises(self.hook.NotRun):
-            self.contained("post-edit", budget=10)
-        time.sleep(1)
-        alive = [pid for pid in os.listdir("/proc") if pid.isdigit() and self._has(pid, token)]
-        self.assertEqual([], alive)
-
-    @staticmethod
-    def _has(pid, token):
-        try:
-            return token.encode() in Path("/proc", pid, "cmdline").read_bytes()
-        except OSError:
-            return False
+        self.make_project({"test_ok.py": slow})
+        thread, box = _run_in_thread(lambda: self.contained("post-edit", budget=12))
+        leaders = _wait_for(lambda: {p: sid for p, sid in _pids_with(token).items() if p == sid}, 10)
+        thread.join(60)
+        self.assertTrue(leaders, "no descendant was seen alive as a session leader: the scenario did not run")
+        kind, value = box["result"]
+        self.assertEqual("raised", kind, value)
+        self.assertIsInstance(value, self.hook.NotRun)
+        self.assertIn("time budget", str(value))
+        self.assertEqual({}, _remaining(token, 3))
 
 
 if __name__ == "__main__":
