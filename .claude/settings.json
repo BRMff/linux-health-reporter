@@ -12,6 +12,30 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/lhr_auto_tests.py post-edit",
+            "timeout": 90,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -B \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/lhr_auto_tests.py stop",
+            "timeout": 240
+          }
+        ]
+      }
     ]
   }
 }
