@@ -7,3 +7,6 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+
+# Local opt-in for the automatic Claude Code tests (never committed; see docs/engineering-workflow.md)
+.claude/auto-tests.local
